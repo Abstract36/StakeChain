@@ -74,6 +74,9 @@ const Analytics = () => {
   const [history, setHistory] = useState(null);
   const [earnPos, setEarnPos] = useState(null);
   const [market, setMarket] = useState(null);
+  // set when the yields API answers 410 (project retired) instead of data,
+  // so the page can say that instead of just rendering nothing
+  const [apiRetired, setApiRetired] = useState(null);
 
   // ----- personal: STACH positions (instant) + on-chain history (async) ---
   const loadPersonal = useCallback(async () => {
@@ -141,7 +144,13 @@ const Analytics = () => {
     if (!account || !onTarget) return;
     (async () => {
       try {
-        const { vaults } = await (await fetch(`${API_URL}/vaults`)).json();
+        const vaultsRes = await (await fetch(`${API_URL}/vaults`)).json();
+        if (vaultsRes?.error === "gone") {
+          setApiRetired(vaultsRes);
+          setEarnPos([]);
+          return;
+        }
+        const { vaults } = vaultsRes;
         const p = readProvider();
         // Aave positions are plain aToken balances; ERC-4626 vaults report
         // maxWithdraw. allSettled so one unreadable market cannot blank the
@@ -225,7 +234,14 @@ const Analytics = () => {
   useEffect(() => {
     fetch(`${API_URL}/yields`)
       .then((r) => r.json())
-      .then((d) => setMarket(d.pools))
+      .then((d) => {
+        if (d?.error === "gone") {
+          setApiRetired(d);
+          setMarket([]);
+        } else {
+          setMarket(d.pools || []);
+        }
+      })
       .catch(() => setMarket([]));
   }, []);
 
@@ -359,6 +375,17 @@ const Analytics = () => {
             </TableContainer>
           )}
         </>
+      )}
+
+      {apiRetired && (
+        <Typography color="text.secondary" mb={2}>
+          Market data and lending positions are unavailable — the StakeChain
+          API was retired on {apiRetired.retiredAt}.{" "}
+          <a href={apiRetired.postmortem} target="_blank" rel="noreferrer">
+            See the postmortem
+          </a>
+          . Your STACH stake and rewards above still read live from the chain.
+        </Typography>
       )}
 
       {marketStats && (

@@ -26,8 +26,9 @@ const coinbaseLink = () =>
 const Topbar = () => {
   const theme = useTheme();
   const colorMode = useContext(ColorModeContext);
-  const { account, chainId, connect } = useWallet();
+  const { account, chainId, connect, disconnect } = useWallet();
   const [walletMenuEl, setWalletMenuEl] = useState(null);
+  const [accountMenuEl, setAccountMenuEl] = useState(null);
 
   return (
     <Box
@@ -62,7 +63,31 @@ const Topbar = () => {
               icon={<AccountBalanceWalletOutlinedIcon />}
               label={short(account)}
               variant="outlined"
+              onClick={(e) => setAccountMenuEl(e.currentTarget)}
+              sx={{ cursor: "pointer" }}
             />
+            <Menu
+              anchorEl={accountMenuEl}
+              open={Boolean(accountMenuEl)}
+              onClose={() => setAccountMenuEl(null)}
+            >
+              <MenuItem
+                onClick={() => {
+                  navigator.clipboard?.writeText(account);
+                  setAccountMenuEl(null);
+                }}
+              >
+                Copy address
+              </MenuItem>
+              <MenuItem
+                onClick={() => {
+                  setAccountMenuEl(null);
+                  disconnect();
+                }}
+              >
+                Disconnect
+              </MenuItem>
+            </Menu>
           </>
         ) : window.ethereum ? (
           <Button

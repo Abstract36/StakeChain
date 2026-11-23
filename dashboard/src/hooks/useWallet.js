@@ -78,5 +78,22 @@ export default function useWallet() {
     [ensureTargetChain]
   );
 
-  return { account, chainId, connect, ensureTargetChain };
+  // EIP-1193 has no real "log out"; wallet_revokePermissions (EIP-2255) drops
+  // the grant on wallets that support it, so the next connect() re-prompts
+  // account selection instead of silently reusing the same address. Either
+  // way, clearing local state lets the app forget the account now.
+  const disconnect = useCallback(async () => {
+    try {
+      await window.ethereum?.request({
+        method: "wallet_revokePermissions",
+        params: [{ eth_accounts: {} }],
+      });
+    } catch {
+      // not supported by this wallet — local state below is still cleared
+    }
+    setAccount(null);
+    setChainId(null);
+  }, []);
+
+  return { account, chainId, connect, disconnect, ensureTargetChain };
 }
