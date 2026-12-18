@@ -24,6 +24,13 @@ const API_URL = process.env.REACT_APP_YIELDS_API || "http://localhost:4000";
 const STACH_ADDRESS = process.env.REACT_APP_STACH_ADDRESS || "";
 // first block to scan for the user's STACH events (contract deploy height)
 const DEPLOY_BLOCK = Number(process.env.REACT_APP_STACH_DEPLOY_BLOCK || 53190000);
+// eth_getLogs this far back now needs a paid archive token on both free RPCs
+// this page uses (measured 2026-12-18: publicnode refuses anything past
+// ~12-15M blocks behind head with "Archive requests require a personal
+// token"). Deploy height is ~19M blocks back already, so scanning the full
+// range is a permanent failure, not a flaky one — no retry fixes that.
+// 5M blocks (~4 months on Base) stays comfortably inside the free window.
+const HISTORY_WINDOW_BLOCKS = 5_000_000;
 
 const STACH_ABI = [
   "function balanceOf(address) view returns (uint256)",
@@ -117,13 +124,16 @@ const Analytics = () => {
       totalClaimed: null, // filled by phase 2
     });
 
-    // phase 2: event history via the log RPC (chunked: 50k-block cap). Each
-    // event type's scan, and the latest-block lookup, retries independently.
+    // phase 2: event history via the log RPC (chunked: 50k-block cap), bounded
+    // to a recent window that stays inside free-tier RPC limits (see
+    // HISTORY_WINDOW_BLOCKS above). Each event type's scan, and the
+    // latest-block lookup, retries independently.
     const latest = await withRpcRetry((p) => p.getBlockNumber());
+    const fromBlock = Math.max(DEPLOY_BLOCK, latest - HISTORY_WINDOW_BLOCKS);
     const scan = (filterOf) =>
       withRpcRetry((p) => {
         const c = new ethers.Contract(STACH_ADDRESS, STACH_ABI, p);
-        return queryChunked(c, filterOf(c), DEPLOY_BLOCK, latest);
+        return queryChunked(c, filterOf(c), fromBlock, latest);
       });
     const [stakes, unstakes, claims] = await Promise.all([
       scan((c) => c.filters.Staked(account)),
@@ -318,7 +328,7 @@ const Analytics = () => {
               ["Staked (flexible)", `${fmt(stach.flexStaked)}`],
               ["Staked (locked)", `${fmt(stach.lockedStaked)}`],
               ["Pending rewards", `${fmt(stach.pending)}`],
-              ["Rewards claimed (all time)", `${fmt(stach.totalClaimed)}`],
+              ["Rewards claimed (recent)", `${fmt(stach.totalClaimed)}`],
             ].map(([label, value]) => (
               <Grid item xs={6} md={2.4} key={label}>
                 <Card sx={{ height: "100%" }}>
@@ -370,8 +380,12 @@ const Analytics = () => {
             </>
           )}
 
-          <Typography variant="h5" mb={1}>
+          <Typography variant="h5" mb={0.5}>
             History
+          </Typography>
+          <Typography variant="body2" color="text.secondary" mb={1}>
+            Last ~4 months — older activity needs an archive RPC this page
+            doesn't have.
           </Typography>
           {history === null && personalError ? (
             // loadPersonal() can fail after the cards already rendered —
