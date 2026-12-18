@@ -348,7 +348,14 @@ const Analytics = () => {
           <Typography variant="h5" mb={1}>
             History
           </Typography>
-          {history === null ? (
+          {history === null && personalError ? (
+            // loadPersonal() can fail after the cards already rendered —
+            // phase 1 (balances) succeeded, phase 2 (event scan) didn't —
+            // so say so instead of leaving "Reading your history…" up forever
+            <Typography color="error" mb={3}>
+              Couldn't read your history from the chain: {personalError}
+            </Typography>
+          ) : history === null ? (
             // the scan walks the chain in chunks, so say so instead of
             // showing an empty result that looks like an answer
             <Box display="flex" alignItems="center" gap={1} mb={3}>
