@@ -63,6 +63,21 @@ const fmt = (bn) =>
 const fmtUsd = (n) =>
   n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : `$${(n / 1e6).toFixed(1)}M`;
 
+// ethers reports a timed-out eth_call as CALL_EXCEPTION / "missing revert
+// data", which reads like a contract bug. These getters have no require()
+// that could legitimately revert on a valid address, so that shape is always
+// the RPC, not the contract — say that instead of the confusing raw message.
+const describeRpcError = (e) => {
+  const inner = e?.error || {};
+  if (e?.code === "TIMEOUT" || inner.code === "TIMEOUT" || inner.reason === "timeout") {
+    return "The Base RPC is slow to respond right now — this isn't about your stake. Try again in a moment.";
+  }
+  if (["CALL_EXCEPTION", "NETWORK_ERROR", "SERVER_ERROR"].includes(e?.code)) {
+    return "Couldn't reach a working Base RPC endpoint right now. Try again in a moment.";
+  }
+  return String(e?.message || e);
+};
+
 const Analytics = () => {
   const { account, chainId, connect } = useWallet();
   const onTarget = chainId === TARGET_CHAIN_ID;
@@ -78,66 +93,76 @@ const Analytics = () => {
   const [personalError, setPersonalError] = useState(null);
 
   // ----- personal: STACH positions (instant) + on-chain history (async) ---
+  // Each call below retries on its own (withRpcRetry), rather than the whole
+  // function retrying as one block: a single flaky call used to force
+  // redoing every other call too, including ones that had already
+  // succeeded, which multiplied one timeout into a much longer stall.
   const loadPersonal = useCallback(async () => {
     if (!account || !onTarget || !STACH_ADDRESS) return;
-    await withRpcRetry(async (p) => {
-      const c = new ethers.Contract(STACH_ADDRESS, STACH_ABI, p);
+    const read = (fn) =>
+      withRpcRetry((p) => fn(new ethers.Contract(STACH_ADDRESS, STACH_ABI, p)));
 
-      // phase 1: four view calls — the cards render immediately
-      const [balance, pending, flex, locked] = await Promise.all([
-        c.balanceOf(account),
-        c.rewards(account),
-        c.flexibleStakingUsers(account),
-        c.lockedStakingUsers(account),
-      ]);
-      setStach({
-        balance,
-        pending,
-        flexStaked: flex.tokenAmount,
-        lockedStaked: locked.tokenAmount,
-        totalClaimed: null, // filled by phase 2
-      });
-
-      // phase 2: event history via the fast log RPC (chunked: 50k-block cap)
-      const latest = await p.getBlockNumber();
-      const [stakes, unstakes, claims] = await Promise.all([
-        queryChunked(c, c.filters.Staked(account), DEPLOY_BLOCK, latest),
-        queryChunked(c, c.filters.Unstaked(account), DEPLOY_BLOCK, latest),
-        queryChunked(c, c.filters.RewardsWithdrawn(account), DEPLOY_BLOCK, latest),
-      ]);
-      const events = [...stakes, ...unstakes, ...claims]
-        .sort((a, b) => b.blockNumber - a.blockNumber)
-        .slice(0, 20);
-      const uniqueBlocks = [...new Set(events.map((e) => e.blockNumber))];
-      const ts = Object.fromEntries(
-        (await Promise.all(uniqueBlocks.map((b) => p.getBlock(b)))).map((b) => [
-          b.number,
-          b.timestamp,
-        ])
-      );
-      const rows = events.map((e) => ({
-        key: e.transactionHash + e.logIndex,
-        date: new Date(ts[e.blockNumber] * 1000).toLocaleString(),
-        kind:
-          e.event === "Staked"
-            ? `Stake (${e.args.locked ? "locked" : "flexible"})`
-            : e.event === "Unstaked"
-            ? `Unstake (${e.args.locked ? "locked" : "flexible"})`
-            : "Rewards claimed",
-        amount: fmt(e.args.amount),
-      }));
-      const totalClaimed = claims.reduce(
-        (s, e) => s.add(e.args.amount),
-        ethers.BigNumber.from(0)
-      );
-      setStach((prev) => ({ ...prev, totalClaimed }));
-      setHistory(rows);
+    // phase 1: four view calls — the cards render immediately
+    const [balance, pending, flex, locked] = await Promise.all([
+      read((c) => c.balanceOf(account)),
+      read((c) => c.rewards(account)),
+      read((c) => c.flexibleStakingUsers(account)),
+      read((c) => c.lockedStakingUsers(account)),
+    ]);
+    setStach({
+      balance,
+      pending,
+      flexStaked: flex.tokenAmount,
+      lockedStaked: locked.tokenAmount,
+      totalClaimed: null, // filled by phase 2
     });
+
+    // phase 2: event history via the log RPC (chunked: 50k-block cap). Each
+    // event type's scan, and the latest-block lookup, retries independently.
+    const latest = await withRpcRetry((p) => p.getBlockNumber());
+    const scan = (filterOf) =>
+      withRpcRetry((p) => {
+        const c = new ethers.Contract(STACH_ADDRESS, STACH_ABI, p);
+        return queryChunked(c, filterOf(c), DEPLOY_BLOCK, latest);
+      });
+    const [stakes, unstakes, claims] = await Promise.all([
+      scan((c) => c.filters.Staked(account)),
+      scan((c) => c.filters.Unstaked(account)),
+      scan((c) => c.filters.RewardsWithdrawn(account)),
+    ]);
+    const events = [...stakes, ...unstakes, ...claims]
+      .sort((a, b) => b.blockNumber - a.blockNumber)
+      .slice(0, 20);
+    const uniqueBlocks = [...new Set(events.map((e) => e.blockNumber))];
+    const ts = Object.fromEntries(
+      (
+        await Promise.all(
+          uniqueBlocks.map((b) => withRpcRetry((p) => p.getBlock(b)))
+        )
+      ).map((b) => [b.number, b.timestamp])
+    );
+    const rows = events.map((e) => ({
+      key: e.transactionHash + e.logIndex,
+      date: new Date(ts[e.blockNumber] * 1000).toLocaleString(),
+      kind:
+        e.event === "Staked"
+          ? `Stake (${e.args.locked ? "locked" : "flexible"})`
+          : e.event === "Unstaked"
+          ? `Unstake (${e.args.locked ? "locked" : "flexible"})`
+          : "Rewards claimed",
+      amount: fmt(e.args.amount),
+    }));
+    const totalClaimed = claims.reduce(
+      (s, e) => s.add(e.args.amount),
+      ethers.BigNumber.from(0)
+    );
+    setStach((prev) => ({ ...prev, totalClaimed }));
+    setHistory(rows);
   }, [account, onTarget]);
 
   useEffect(() => {
     setPersonalError(null);
-    loadPersonal().catch((e) => setPersonalError(String(e.message || e)));
+    loadPersonal().catch((e) => setPersonalError(describeRpcError(e)));
   }, [loadPersonal]);
 
   // ----- personal: lending deposits (Morpho vaults + Aave reserves) -----
