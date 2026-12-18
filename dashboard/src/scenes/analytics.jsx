@@ -18,16 +18,12 @@ import {
 } from "@mui/material";
 import { ethers } from "ethers";
 import useWallet, { TARGET_CHAIN_ID } from "../hooks/useWallet";
+import { withRpcRetry, pickProvider } from "../hooks/rpc";
 
 const API_URL = process.env.REACT_APP_YIELDS_API || "http://localhost:4000";
 const STACH_ADDRESS = process.env.REACT_APP_STACH_ADDRESS || "";
 // first block to scan for the user's STACH events (contract deploy height)
 const DEPLOY_BLOCK = Number(process.env.REACT_APP_STACH_DEPLOY_BLOCK || 53190000);
-
-// mainnet.base.org times out on topic getLogs; publicnode answers in ~1s
-const READ_RPC = "https://base-rpc.publicnode.com";
-const readProvider = () =>
-  new ethers.providers.JsonRpcProvider({ url: READ_RPC, timeout: 15000 });
 
 const STACH_ABI = [
   "function balanceOf(address) view returns (uint256)",
@@ -77,66 +73,71 @@ const Analytics = () => {
   // set when the yields API answers 410 (project retired) instead of data,
   // so the page can say that instead of just rendering nothing
   const [apiRetired, setApiRetired] = useState(null);
+  // set only once every RPC endpoint has failed, so the page can say that
+  // instead of spinning forever on a load that silently gave up
+  const [personalError, setPersonalError] = useState(null);
 
   // ----- personal: STACH positions (instant) + on-chain history (async) ---
   const loadPersonal = useCallback(async () => {
     if (!account || !onTarget || !STACH_ADDRESS) return;
-    const p = readProvider();
-    const c = new ethers.Contract(STACH_ADDRESS, STACH_ABI, p);
+    await withRpcRetry(async (p) => {
+      const c = new ethers.Contract(STACH_ADDRESS, STACH_ABI, p);
 
-    // phase 1: four view calls — the cards render immediately
-    const [balance, pending, flex, locked] = await Promise.all([
-      c.balanceOf(account),
-      c.rewards(account),
-      c.flexibleStakingUsers(account),
-      c.lockedStakingUsers(account),
-    ]);
-    setStach({
-      balance,
-      pending,
-      flexStaked: flex.tokenAmount,
-      lockedStaked: locked.tokenAmount,
-      totalClaimed: null, // filled by phase 2
+      // phase 1: four view calls — the cards render immediately
+      const [balance, pending, flex, locked] = await Promise.all([
+        c.balanceOf(account),
+        c.rewards(account),
+        c.flexibleStakingUsers(account),
+        c.lockedStakingUsers(account),
+      ]);
+      setStach({
+        balance,
+        pending,
+        flexStaked: flex.tokenAmount,
+        lockedStaked: locked.tokenAmount,
+        totalClaimed: null, // filled by phase 2
+      });
+
+      // phase 2: event history via the fast log RPC (chunked: 50k-block cap)
+      const latest = await p.getBlockNumber();
+      const [stakes, unstakes, claims] = await Promise.all([
+        queryChunked(c, c.filters.Staked(account), DEPLOY_BLOCK, latest),
+        queryChunked(c, c.filters.Unstaked(account), DEPLOY_BLOCK, latest),
+        queryChunked(c, c.filters.RewardsWithdrawn(account), DEPLOY_BLOCK, latest),
+      ]);
+      const events = [...stakes, ...unstakes, ...claims]
+        .sort((a, b) => b.blockNumber - a.blockNumber)
+        .slice(0, 20);
+      const uniqueBlocks = [...new Set(events.map((e) => e.blockNumber))];
+      const ts = Object.fromEntries(
+        (await Promise.all(uniqueBlocks.map((b) => p.getBlock(b)))).map((b) => [
+          b.number,
+          b.timestamp,
+        ])
+      );
+      const rows = events.map((e) => ({
+        key: e.transactionHash + e.logIndex,
+        date: new Date(ts[e.blockNumber] * 1000).toLocaleString(),
+        kind:
+          e.event === "Staked"
+            ? `Stake (${e.args.locked ? "locked" : "flexible"})`
+            : e.event === "Unstaked"
+            ? `Unstake (${e.args.locked ? "locked" : "flexible"})`
+            : "Rewards claimed",
+        amount: fmt(e.args.amount),
+      }));
+      const totalClaimed = claims.reduce(
+        (s, e) => s.add(e.args.amount),
+        ethers.BigNumber.from(0)
+      );
+      setStach((prev) => ({ ...prev, totalClaimed }));
+      setHistory(rows);
     });
-
-    // phase 2: event history via the fast log RPC (chunked: 50k-block cap)
-    const latest = await p.getBlockNumber();
-    const [stakes, unstakes, claims] = await Promise.all([
-      queryChunked(c, c.filters.Staked(account), DEPLOY_BLOCK, latest),
-      queryChunked(c, c.filters.Unstaked(account), DEPLOY_BLOCK, latest),
-      queryChunked(c, c.filters.RewardsWithdrawn(account), DEPLOY_BLOCK, latest),
-    ]);
-    const events = [...stakes, ...unstakes, ...claims]
-      .sort((a, b) => b.blockNumber - a.blockNumber)
-      .slice(0, 20);
-    const uniqueBlocks = [...new Set(events.map((e) => e.blockNumber))];
-    const ts = Object.fromEntries(
-      (await Promise.all(uniqueBlocks.map((b) => p.getBlock(b)))).map((b) => [
-        b.number,
-        b.timestamp,
-      ])
-    );
-    const rows = events.map((e) => ({
-      key: e.transactionHash + e.logIndex,
-      date: new Date(ts[e.blockNumber] * 1000).toLocaleString(),
-      kind:
-        e.event === "Staked"
-          ? `Stake (${e.args.locked ? "locked" : "flexible"})`
-          : e.event === "Unstaked"
-          ? `Unstake (${e.args.locked ? "locked" : "flexible"})`
-          : "Rewards claimed",
-      amount: fmt(e.args.amount),
-    }));
-    const totalClaimed = claims.reduce(
-      (s, e) => s.add(e.args.amount),
-      ethers.BigNumber.from(0)
-    );
-    setStach((prev) => ({ ...prev, totalClaimed }));
-    setHistory(rows);
   }, [account, onTarget]);
 
   useEffect(() => {
-    loadPersonal().catch(() => {});
+    setPersonalError(null);
+    loadPersonal().catch((e) => setPersonalError(String(e.message || e)));
   }, [loadPersonal]);
 
   // ----- personal: lending deposits (Morpho vaults + Aave reserves) -----
@@ -151,7 +152,7 @@ const Analytics = () => {
           return;
         }
         const { vaults } = vaultsRes;
-        const p = readProvider();
+        const p = await pickProvider();
         // Aave positions are plain aToken balances; ERC-4626 vaults report
         // maxWithdraw. allSettled so one unreadable market cannot blank the
         // whole section.
@@ -275,9 +276,15 @@ const Analytics = () => {
           Switch the wallet to the app's network to load your positions.
         </Typography>
       ) : !stach ? (
-        <Box display="flex" justifyContent="center" p={4}>
-          <CircularProgress />
-        </Box>
+        personalError ? (
+          <Typography color="error" mb={3}>
+            Couldn't read your positions from the chain: {personalError}
+          </Typography>
+        ) : (
+          <Box display="flex" justifyContent="center" p={4}>
+            <CircularProgress />
+          </Box>
+        )
       ) : (
         <>
           <Grid container spacing={2} mb={3}>

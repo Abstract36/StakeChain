@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ethers } from "ethers";
-import { TARGET_CHAIN } from "./useWallet";
+import { withRpcRetry } from "./rpc";
 
 const STACH_ADDRESS = process.env.REACT_APP_STACH_ADDRESS || "";
 
@@ -25,15 +25,15 @@ export default function useStachPools() {
     if (!STACH_ADDRESS) return setError("Contract address not configured");
     (async () => {
       try {
-        const p = new ethers.providers.JsonRpcProvider(TARGET_CHAIN.rpcUrls[0]);
-        const c = new ethers.Contract(STACH_ADDRESS, ABI, p);
+        const call = (fn) =>
+          withRpcRetry((p) => fn(new ethers.Contract(STACH_ADDRESS, ABI, p)));
         const [flex, locked, finish, reserveLeft, contractBal] =
           await Promise.all([
-            c.flexiblePool(),
-            c.lockedPool(),
-            c.periodFinish(),
-            c.rewardTokens(),
-            c.balanceOf(STACH_ADDRESS),
+            call((c) => c.flexiblePool()),
+            call((c) => c.lockedPool()),
+            call((c) => c.periodFinish()),
+            call((c) => c.rewardTokens()),
+            call((c) => c.balanceOf(STACH_ADDRESS)),
           ]);
 
         const flexStaked =
